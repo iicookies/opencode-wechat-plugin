@@ -3,43 +3,61 @@ import { tool } from "@opencode-ai/plugin"
 import { WeChatClient } from "./client.js"
 import { WeChatStore } from "./store.js"
 
+const GLOBAL_KEY = "__opencode_wechat_shared__"
+
+type SharedState = {
+  store: WeChatStore
+  wechat: WeChatClient
+  initialized: boolean
+}
+
 export const WeChatPlugin: Plugin = async (input) => {
   const { client } = input
+  const g = globalThis as unknown as Record<string, unknown>
 
-  const store = new WeChatStore()
-  const wechat = new WeChatClient(store)
+  if (!g[GLOBAL_KEY]) {
+    const store = new WeChatStore()
+    const wechat = new WeChatClient(store)
 
-  const initialized = await wechat.init()
-  if (!initialized) {
-    console.error("[wechat] 初始化失败，插件将不可用")
-    return {}
+    const initialized = await wechat.init()
+    if (!initialized) {
+      console.error("[wechat] 初始化失败，插件将不可用")
+      return {}
+    }
+
+    wechat.onMessage(async (prompt, senderId, contextToken) => {
+      try {
+        let sessionID = store.getSessionID()
+
+        if (!sessionID) {
+          console.log("[wechat] 创建微信专用会话...")
+          const res = await client.session.create({ body: { title: "WeChat Bot" } })
+          if (!res.data) throw new Error("创建会话失败")
+          sessionID = res.data.id
+          store.setSessionID(sessionID)
+          console.log(`[wechat] 会话已创建: ${sessionID}`)
+        }
+
+        await client.session.promptAsync({
+          path: { id: sessionID },
+          body: { parts: [{ type: "text", text: prompt }] },
+        })
+
+        console.log(`[wechat] 消息已注入到会话 ${sessionID}`)
+      } catch (err) {
+        console.error(`[wechat] 注入消息失败:`, err)
+      }
+    })
+
+    wechat.startPolling()
+    g[GLOBAL_KEY] = { store, wechat, initialized: true }
+    console.log("[wechat] 插件已初始化（全局单例，仅一个轮询）")
+  } else {
+    console.log("[wechat] 插件已存在单例，跳过重复初始化")
   }
 
-  wechat.onMessage(async (prompt, senderId, contextToken) => {
-    try {
-      let sessionID = store.getSessionID()
-
-      if (!sessionID) {
-        console.log("[wechat] 创建微信专用会话...")
-        const res = await client.session.create({ body: { title: "WeChat Bot" } })
-        if (!res.data) throw new Error("创建会话失败")
-        sessionID = res.data.id
-        store.setSessionID(sessionID)
-        console.log(`[wechat] 会话已创建: ${sessionID}`)
-      }
-
-      await client.session.promptAsync({
-        path: { id: sessionID },
-        body: { parts: [{ type: "text", text: prompt }] },
-      })
-
-      console.log(`[wechat] 消息已注入到会话 ${sessionID}`)
-    } catch (err) {
-      console.error(`[wechat] 注入消息失败:`, err)
-    }
-  })
-
-  wechat.startPolling()
+  const shared = g[GLOBAL_KEY] as SharedState
+  const { store, wechat } = shared
 
   return {
     tool: {

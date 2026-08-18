@@ -24,6 +24,7 @@
 2. **兼容 npm 构建**：原项目依赖 bun，本分支支持直接用 `npm install` + `npm run build`（node_modules 中无 bun 时也无需安装）。
 3. **修复 ESM 加载问题**：本地模块相对导入补上 `.js` 扩展名。原项目 `moduleResolution: bundler` 依赖打包器解析，直接以 Node ESM 方式加载会报 `ERR_MODULE_NOT_FOUND`。
 4. **状态轮询增加请求头**：`get_qrcode_status` 请求增加 `iLink-App-ClientVersion: 1` 头，参考上游 claude-code-wechat-channel 实现，提升登录稳定性。
+5. **修复重复回复问题**：OpenCode（尤其桌面版）会对同一个插件多次初始化，导致多个轮询循环同时监听微信，同一条消息被多次注入、重复回复。本分支改为**全局单例**（基于 `globalThis` 共享状态），无论插件被初始化多少次，全局只有一个微信客户端在轮询，只回复一次。
 
 ## 前置要求
 
