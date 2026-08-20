@@ -177,6 +177,10 @@ npm run build # 或 bun run build
 npm run dev   # 或 bun run dev
 ```
 
+## 推广
+
+[**维云模型开放平台**](https://vsllm.com/) — 一站式大模型 API 聚合服务，聚合主流大模型，开箱即用，按量计费，适合个人开发者和团队接入。
+
 ## License
 
 MIT
