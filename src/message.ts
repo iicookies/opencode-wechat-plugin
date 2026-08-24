@@ -83,15 +83,15 @@ export function formatForAI(msg: ParsedMessage): string {
   lines.push(`消息类型: ${msg.type}`)
   lines.push(`可回复: ${msg.contextToken ? "是" : "否"}`)
 
+  const instruction = msg.contextToken
+    ? "请直接以自然语言回复。你的回复会自动桥接回微信，无需调用任何工具。如需发送图片可使用 wechat_send_image。回复应使用纯文本风格，因为微信不渲染 Markdown。"
+    : "注意: 此消息缺少上下文token，无法直接回复。请告诉用户发送下一条消息以建立会话。"
+
   return `<wechat_message>
 ${lines.join("\n")}
 ---
 ${msg.content}
 
-${
-  msg.contextToken
-    ? "请使用 wechat_reply 或 wechat_send_image 工具回复此消息。"
-    : "注意: 此消息缺少上下文token，无法直接回复。请告诉用户发送下一条消息以建立会话。"
-}
+${instruction}
 </wechat_message>`
 }
