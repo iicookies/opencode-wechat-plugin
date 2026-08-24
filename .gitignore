@@ -1,2 +1,7 @@
 dist/
 node_modules/
+
+# 本地 opencode 配置（含本机绝对路径，不提交）
+opencode.json
+opencode.jsonc
+.opencode/
