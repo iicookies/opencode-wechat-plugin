@@ -1,6 +1,6 @@
 import fs from "node:fs"
 import path from "node:path"
-import type { AccountData } from "./types.js"
+import type { AccountData, ModelRef } from "./types.js"
 
 export class WeChatStore {
   private dir: string
@@ -48,6 +48,30 @@ export class WeChatStore {
 
   clearSessionID(): void {
     const file = path.join(this.dir, "session.json")
+    try {
+      fs.unlinkSync(file)
+    } catch {}
+  }
+
+  getModel(): ModelRef | null {
+    try {
+      const file = path.join(this.dir, "model.json")
+      if (!fs.existsSync(file)) return null
+      const data = JSON.parse(fs.readFileSync(file, "utf-8"))
+      if (!data.providerID || !data.modelID) return null
+      return { providerID: data.providerID, modelID: data.modelID }
+    } catch {
+      return null
+    }
+  }
+
+  setModel(model: ModelRef): void {
+    const file = path.join(this.dir, "model.json")
+    fs.writeFileSync(file, JSON.stringify(model, null, 2), "utf-8")
+  }
+
+  clearModel(): void {
+    const file = path.join(this.dir, "model.json")
     try {
       fs.unlinkSync(file)
     } catch {}

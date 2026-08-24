@@ -135,7 +135,25 @@ opencode
 
 创建新的微信专用会话，清除对话历史。
 
+## 微信侧命令
+
+在微信里直接发送以下命令，插件本地处理，不进入模型：
+
+```
+/help            显示帮助
+/new             开启新会话（清空对话历史）
+/model           查看当前模型
+/model <p>/<m>   切换模型，例如 /model opencode/mimo-v2.5-free
+/model default   恢复跟随 OpenCode 默认模型
+/models          列出可用模型
+/status          查看当前会话与模型
+```
+
+`/model` 选定的模型持久化在 `~/.opencode/wechat/model.json`，每轮请求都会显式带上，
+因此不会再沿用会话里已下架的旧模型。切换前会校验模型是否存在，不存在会列出可用模型。
+
 ## 消息格式
+
 
 微信消息会以以下格式注入到会话：
 
@@ -161,6 +179,7 @@ opencode
 ~/.opencode/wechat/
 ├── account.json     # 微信登录凭据
 ├── session.json     # OpenCode 会话ID
+├── model.json       # /model 选定的模型（未设置则跟随 OpenCode 默认）
 ├── context.json     # 上下文token缓存
 └── sync_buf.txt     # 同步状态
 ```

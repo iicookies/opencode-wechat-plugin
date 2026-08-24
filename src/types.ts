@@ -6,6 +6,11 @@ export type AccountData = {
   savedAt: string
 }
 
+export type ModelRef = {
+  providerID: string
+  modelID: string
+}
+
 export type WeChatMessage = {
   from_user_id?: string
   to_user_id?: string

@@ -23,8 +23,9 @@ const LONG_POLL_TIMEOUT_MS = 35_000
 export class WeChatClient {
   private account: AccountData | null = null
   private polling = false
-  private onMessageCallback: ((prompt: string, senderId: string, contextToken: string | null) => Promise<void>) | null =
-    null
+  private onMessageCallback:
+    | ((prompt: string, senderId: string, contextToken: string | null, rawText: string) => Promise<void>)
+    | null = null
 
   constructor(private store: WeChatStore) {}
 
@@ -38,7 +39,9 @@ export class WeChatClient {
     return true
   }
 
-  onMessage(callback: (prompt: string, senderId: string, contextToken: string | null) => Promise<void>): void {
+  onMessage(
+    callback: (prompt: string, senderId: string, contextToken: string | null, rawText: string) => Promise<void>,
+  ): void {
     this.onMessageCallback = callback
   }
 
@@ -173,7 +176,8 @@ export class WeChatClient {
 
           if (this.onMessageCallback) {
             const prompt = formatForAI(parsed)
-            await this.onMessageCallback(prompt, contextKey, parsed.contextToken)
+            const rawText = parsed.type === "text" ? parsed.content : ""
+            await this.onMessageCallback(prompt, contextKey, parsed.contextToken, rawText)
           }
         }
       } catch (err) {

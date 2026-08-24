@@ -3,6 +3,7 @@ import { tool } from "@opencode-ai/plugin"
 import type { Event, Part } from "@opencode-ai/sdk"
 import { WeChatClient } from "./client.js"
 import { WeChatStore } from "./store.js"
+import { handleCommand } from "./commands.js"
 import { markdownToText } from "./format.js"
 
 const GLOBAL_KEY = "__opencode_wechat_shared__"
@@ -38,16 +39,7 @@ class WeChatBridge {
 
   /** 微信消息到达：入队或立即注入（同一会话同时只处理一条，避免被 busy 丢弃） */
   async injectMessage(prompt: string, recipient: string): Promise<void> {
-    let sessionID = this.store.getSessionID()
-
-    if (!sessionID) {
-      console.log("[wechat] 创建微信专用会话...")
-      const res = await this.client.session.create({ body: { title: "WeChat Bot" } })
-      if (!res.data) throw new Error("创建会话失败")
-      sessionID = res.data.id
-      this.store.setSessionID(sessionID)
-      console.log(`[wechat] 会话已创建: ${sessionID}`)
-    }
+    const sessionID = await this.ensureSession()
 
     if (this.inFlight.has(sessionID)) {
       const q = this.queue.get(sessionID) ?? []
@@ -60,15 +52,48 @@ class WeChatBridge {
     await this.startTurn(sessionID, recipient, prompt)
   }
 
+  /** 取当前会话，不存在则创建 */
+  async ensureSession(): Promise<string> {
+    const existing = this.store.getSessionID()
+    if (existing) return existing
+    return await this.createSession()
+  }
+
+  /** 新建会话并持久化，同时丢弃旧会话的排队与在途状态 */
+  async createSession(): Promise<string> {
+    const old = this.store.getSessionID()
+    console.log("[wechat] 创建微信专用会话...")
+    const res = await this.client.session.create({ body: { title: "WeChat Bot" } })
+    if (!res.data) throw new Error("创建会话失败")
+    const sessionID = res.data.id
+    this.store.setSessionID(sessionID)
+    if (old) this.forgetSession(old)
+    console.log(`[wechat] 会话已创建: ${sessionID}`)
+    return sessionID
+  }
+
+  private forgetSession(sessionID: string): void {
+    this.queue.delete(sessionID)
+    this.inFlight.delete(sessionID)
+    for (const [id, turn] of this.turns) {
+      if (turn.sessionID === sessionID) this.turns.delete(id)
+    }
+  }
+
   private async startTurn(sessionID: string, recipient: string, prompt: string): Promise<void> {
     this.inFlight.add(sessionID)
     const userMessageID = generateMessageID()
     this.startTrackerTurn(userMessageID, sessionID, recipient)
+    const model = this.store.getModel()
 
     try {
       await this.client.session.promptAsync({
         path: { id: sessionID },
-        body: { messageID: userMessageID, parts: [{ type: "text", text: prompt }] },
+        body: {
+          messageID: userMessageID,
+          parts: [{ type: "text", text: prompt }],
+          ...(model ? { model } : {}),
+        },
       })
       console.log(`[wechat] 消息已注入到会话 ${sessionID}，等待 AI 回复...`)
     } catch (err) {
@@ -77,6 +102,7 @@ class WeChatBridge {
       console.error(`[wechat] 注入消息失败:`, err)
     }
   }
+
 
   /** wechat_reply 工具发送成功后调用，抑制本轮自动文本回复，避免重复 */
   markManualReply(recipient: string): void {
@@ -240,8 +266,18 @@ export const WeChatPlugin: Plugin = async (input) => {
       return {}
     }
 
-    wechat.onMessage(async (prompt, senderId) => {
+    wechat.onMessage(async (prompt, senderId, _contextToken, rawText) => {
       try {
+        const reply = await handleCommand(rawText, {
+          client,
+          store,
+          newSession: () => bridge.createSession(),
+        })
+        if (reply !== null) {
+          console.log(`[wechat] 命令已处理: ${rawText.trim()}`)
+          await wechat.sendText(senderId, reply)
+          return
+        }
         await bridge.injectMessage(prompt, senderId)
       } catch (err) {
         console.error(`[wechat] 处理消息失败:`, err)
@@ -320,11 +356,8 @@ export const WeChatPlugin: Plugin = async (input) => {
         description: "创建新的微信专用会话（用于清除对话历史）",
         args: {},
         async execute() {
-          store.clearSessionID()
-          const res = await client.session.create({ body: { title: "WeChat Bot" } })
-          if (!res.data) throw new Error("创建会话失败")
-          store.setSessionID(res.data.id)
-          return `已创建新会话: ${res.data.id}`
+          const id = await bridge.createSession()
+          return `已创建新会话: ${id}`
         },
       }),
     },
