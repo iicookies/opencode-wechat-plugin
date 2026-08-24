@@ -5,3 +5,5 @@ node_modules/
 opencode.json
 opencode.jsonc
 .opencode/
+cacert.pem
+github_chain.pem
