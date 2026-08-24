@@ -17,7 +17,8 @@
   ],
   "scripts": {
     "build": "tsc",
-    "dev": "tsc --watch"
+    "dev": "tsc --watch",
+    "reset": "node scripts/reset.js"
   },
   "dependencies": {
     "qrcode": "^1.5.4",

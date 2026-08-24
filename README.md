@@ -165,6 +165,18 @@ opencode
 └── sync_buf.txt     # 同步状态
 ```
 
+### 重新绑定微信 / 清理状态
+
+```bash
+npm run reset                 # 删除登录凭据，下次启动重新扫码绑定新的 ClawBot
+npm run reset -- --session    # 只清空 OpenCode 会话（清除对话历史，保留登录）
+npm run reset -- --all        # 全部清理
+npm run reset -- --dry-run    # 只看会删哪些文件
+npm run reset -- --dir=<路径>  # 指定状态目录（默认 ~/.opencode/wechat）
+```
+
+清理后需**完全退出** OpenCode 再重启：插件是 `globalThis` 单例，进程不退出不会重新初始化。
+
 ## 注意事项
 
 1. **单用户模式**: 当前版本为单用户模式，所有微信消息路由到一个 OpenCode 会话
