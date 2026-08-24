@@ -19,6 +19,10 @@ import { MSG_TYPE_USER, MSG_TYPE_BOT, MSG_STATE_FINISH, MSG_ITEM_TEXT, MSG_ITEM_
 const ILINK_BASE = "https://ilinkai.weixin.qq.com"
 const BOT_TYPE = "3"
 const LONG_POLL_TIMEOUT_MS = 35_000
+/** 关闭扫码页服务前的等待时间，需大于页面轮询间隔，否则页面看不到终态 */
+const QR_PAGE_LINGER_MS = 2_500
+
+type QrPageStatus = { status: "wait" | "scaned" | "confirmed" | "expired" }
 
 export class WeChatClient {
   private account: AccountData | null = null
@@ -213,7 +217,10 @@ export class WeChatClient {
       (r) => r.json(),
     )) as { qrcode: string; qrcode_img_content: string }
 
-    const qrPage = await this.startQrPage(qrResp)
+    // 扫码页只读这个共享状态。get_qrcode_status 的 confirmed 只能被消费一次，
+    // 页面与本循环各自直连该接口会互相抢占，导致本循环拿不到 confirmed。
+    const shared: QrPageStatus = { status: "wait" }
+    const qrPage = await this.startQrPage(qrResp, shared)
     if (qrPage) {
       console.log(`[wechat] 扫码页面已打开: ${qrPage.url}`)
     } else {
@@ -237,6 +244,8 @@ export class WeChatClient {
         ilink_user_id?: string
       }
 
+      shared.status = status.status
+
       switch (status.status) {
         case "wait":
           break
@@ -248,12 +257,13 @@ export class WeChatClient {
           break
         case "expired":
           console.log("[wechat] 二维码已过期，请重新启动。")
-          qrPage?.stop()
+          await this.closeQrPage(qrPage)
           return null
         case "confirmed": {
           if (!status.ilink_bot_id || !status.bot_token) {
             console.error("[wechat] 登录确认但未返回 bot 信息")
-            qrPage?.stop()
+            shared.status = "expired"
+            await this.closeQrPage(qrPage)
             return null
           }
           const account: AccountData = {
@@ -265,7 +275,7 @@ export class WeChatClient {
           }
           this.store.saveCredentials(account)
           console.log("[wechat] 微信连接成功！")
-          qrPage?.stop()
+          await this.closeQrPage(qrPage)
           return account
         }
       }
@@ -273,11 +283,19 @@ export class WeChatClient {
     }
 
     console.log("[wechat] 登录超时")
-    qrPage?.stop()
+    shared.status = "expired"
+    await this.closeQrPage(qrPage)
     return null
   }
 
-  private async startQrPage(qrResp: { qrcode: string; qrcode_img_content: string }) {
+  /** 留出一轮页面轮询的时间，让扫码页显示终态后再关闭本地服务 */
+  private async closeQrPage(qrPage: { stop: () => void } | null): Promise<void> {
+    if (!qrPage) return
+    await this.sleep(QR_PAGE_LINGER_MS)
+    qrPage.stop()
+  }
+
+  private async startQrPage(qrResp: { qrcode: string; qrcode_img_content: string }, shared: QrPageStatus) {
     try {
       const qrDataUrl = await QRCode.toDataURL(qrResp.qrcode_img_content, {
         width: 320,
@@ -289,19 +307,8 @@ export class WeChatClient {
         const url = req.url ?? "/"
 
         if (url.startsWith("/status")) {
-          fetch(
-            `${ILINK_BASE}/ilink/bot/get_qrcode_status?qrcode=${encodeURIComponent(qrResp.qrcode)}`,
-            { headers: { "iLink-App-ClientVersion": "1" } },
-          )
-            .then((r) => r.json())
-            .then((data) => {
-              res.setHeader("Content-Type", "application/json")
-              res.end(JSON.stringify(data))
-            })
-            .catch((err) => {
-              res.statusCode = 500
-              res.end(JSON.stringify({ status: "error", message: String(err) }))
-            })
+          res.setHeader("Content-Type", "application/json")
+          res.end(JSON.stringify(shared))
           return
         }
 
@@ -324,6 +331,7 @@ export class WeChatClient {
         url: pageUrl,
         stop: (): void => {
           try {
+            server.closeAllConnections?.()
             server.close()
           } catch {}
         },
@@ -372,17 +380,29 @@ export class WeChatClient {
 <body>
   <div class="card">
     <h1>OpenCode 微信登录</h1>
-    <p class="sub">请使用微信「扫一扫」扫描以下二维码</p>
-    <img class="qr" src="${qrDataUrl}" alt="微信登录二维码">
+    <p class="sub" id="sub">请使用微信「扫一扫」扫描以下二维码</p>
+    <img class="qr" id="qr" src="${qrDataUrl}" alt="微信登录二维码">
     <div id="status" class="wait">等待扫码...</div>
-    <div class="link">或复制链接到微信中打开：<br>${rawUrl}</div>
+    <div class="link" id="link">或复制链接到微信中打开：<br>${rawUrl}</div>
   </div>
 <script>
   var done = false;
+  var timer = null;
   function setStatus(text, cls) {
     var el = document.getElementById('status');
     el.textContent = text;
     el.className = cls || 'wait';
+  }
+  function finish(text, cls) {
+    setStatus(text, cls);
+    done = true;
+    if (timer) clearInterval(timer);
+    // 二维码已失效，隐藏掉避免误以为还需要再扫一次
+    document.getElementById('qr').style.display = 'none';
+    document.getElementById('link').style.display = 'none';
+    document.getElementById('sub').style.display = 'none';
+    // 非脚本打开的窗口通常无法被 close()，失败时靠上面的文案提示手动关闭
+    setTimeout(function () { try { window.close(); } catch (e) {} }, 1000);
   }
   async function poll() {
     if (done) return;
@@ -394,17 +414,14 @@ export class WeChatClient {
       } else if (data.status === 'scaned') {
         setStatus('已扫码，请在微信中确认登录', 'scaned');
       } else if (data.status === 'confirmed') {
-        setStatus('登录成功！AI 助手已上线，请关闭此页面。', 'success');
-        done = true;
-        setTimeout(function () { try { window.close(); } catch (e) {} }, 1500);
+        finish('登录成功！AI 助手已上线，可以关闭此页面了。', 'success');
       } else if (data.status === 'expired') {
-        setStatus('二维码已过期，请重启 opencode 重新获取', 'error');
-        done = true;
+        finish('二维码已过期，请重启 opencode 重新获取', 'error');
       }
     } catch (e) { }
   }
   poll();
-  setInterval(poll, 1500);
+  timer = setInterval(poll, 1500);
 </script>
 </body>
 </html>`
