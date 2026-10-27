@@ -8,7 +8,8 @@ export type AccountData = {
 
 export type ModelRef = {
   providerID: string
-  modelID: string
+  /** OpenCode V2 的 Model.Ref 使用 `id` 字段 */
+  id: string
 }
 
 export type WeChatMessage = {

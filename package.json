@@ -1,7 +1,7 @@
 {
   "name": "opencode-wechat-plugin",
-  "version": "1.0.0",
-  "description": "OpenCode plugin for WeChat integration via ilink API",
+  "version": "2.0.0",
+  "description": "OpenCode V2 plugin for WeChat integration via ilink API",
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -12,7 +12,9 @@
     }
   },
   "files": [
+    "index.js",
     "dist/",
+    "scripts/",
     "README.md"
   ],
   "scripts": {
@@ -25,16 +27,16 @@
     "qrcode-terminal": "^0.12.0"
   },
   "peerDependencies": {
-    "@opencode-ai/plugin": ">=1.0.0",
-    "@opencode-ai/sdk": ">=1.0.0"
+    "@opencode/plugin": ">=2.1.4 <3"
   },
   "devDependencies": {
-    "@opencode-ai/plugin": "^1.0.0",
-    "@opencode-ai/sdk": "^1.0.0",
-    "@types/node": "^20.0.0",
+    "@opencode/client": "^2.1.4",
+    "@opencode/plugin": "^2.1.4",
+    "effect": "^4.0.0",
+    "@types/node": "^22.0.0",
     "@types/qrcode": "^1.5.5",
     "@types/qrcode-terminal": "^0.12.2",
-    "typescript": "^5.0.0"
+    "typescript": "^5.9.0"
   },
   "keywords": [
     "opencode",

@@ -1,8 +1,8 @@
-import type { PluginInput } from "@opencode-ai/plugin"
+import type { Plugin } from "@opencode/plugin"
 import type { WeChatStore } from "./store.js"
 
 export type CommandContext = {
-  client: PluginInput["client"]
+  ctx: Plugin.Context
   store: WeChatStore
   /** 创建新会话并持久化，返回新会话 ID */
   newSession: () => Promise<string>
@@ -23,7 +23,7 @@ const HELP = [
  * 处理微信侧的 slash 命令。返回要发回微信的文本；返回 null 表示不是命令，
  * 应按普通消息注入模型。
  */
-export async function handleCommand(text: string, ctx: CommandContext): Promise<string | null> {
+export async function handleCommand(text: string, cc: CommandContext): Promise<string | null> {
   const trimmed = text.trim()
   if (!trimmed.startsWith("/")) return null
 
@@ -36,19 +36,19 @@ export async function handleCommand(text: string, ctx: CommandContext): Promise<
       return HELP
 
     case "new": {
-      const id = await ctx.newSession()
+      const id = await cc.newSession()
       return `已开启新会话：${id}`
     }
 
     case "model":
-      return arg ? await setModel(ctx, arg) : describeModel(ctx)
+      return arg ? await setModel(cc, arg) : describeModel(cc)
 
     case "models":
-      return await listModels(ctx)
+      return await listModels(cc)
 
     case "status": {
-      const sessionID = ctx.store.getSessionID()
-      return [`会话: ${sessionID ?? "未创建（下条消息时创建）"}`, describeModel(ctx)].join("\n")
+      const sessionID = cc.store.getSessionID()
+      return [`会话: ${sessionID ?? "未创建（下条消息时创建）"}`, describeModel(cc)].join("\n")
     }
 
     default:
@@ -56,17 +56,45 @@ export async function handleCommand(text: string, ctx: CommandContext): Promise<
   }
 }
 
-function describeModel(ctx: CommandContext): string {
-  const model = ctx.store.getModel()
+function describeModel(cc: CommandContext): string {
+  const model = cc.store.getModel()
   return model
-    ? `当前模型: ${model.providerID}/${model.modelID}`
+    ? `当前模型: ${model.providerID}/${model.id}`
     : "当前模型: 未指定，跟随 OpenCode 默认设置"
 }
 
-async function setModel(ctx: CommandContext, arg: string): Promise<string> {
+/** 把会话切换到指定模型；失败只记日志。返回是否成功（尚无会话时视为成功，下轮注入会带上模型） */
+async function switchSessionModel(cc: CommandContext, providerID: string, id: string): Promise<boolean> {
+  const sessionID = cc.store.getSessionID()
+  if (!sessionID) return true
+  try {
+    await cc.ctx.session.switchModel({ sessionID, model: { providerID, id } })
+    return true
+  } catch (err) {
+    console.warn(`[wechat] 切换会话模型失败（将在下一轮注入时重试）: ${err}`)
+    return false
+  }
+}
+
+async function setModel(cc: CommandContext, arg: string): Promise<string> {
   if (arg === "default" || arg === "reset") {
-    ctx.store.clearModel()
-    return "已恢复跟随 OpenCode 默认模型"
+    cc.store.clearModel()
+    // V2 没有“清除会话模型”的 API，显式切回默认模型，避免沿用旧模型
+    let def: { providerID: string; id: string } | null = null
+    try {
+      const res = await cc.ctx.model.default()
+      if (res.data) def = { providerID: res.data.providerID, id: res.data.id }
+    } catch (err) {
+      console.warn(`[wechat] 获取默认模型失败: ${err}`)
+      return "已清除自定义模型，但获取默认模型失败；下条消息会跟随 OpenCode 默认设置"
+    }
+
+    if (!def) return "已恢复跟随 OpenCode 默认模型"
+
+    const ok = await switchSessionModel(cc, def.providerID, def.id)
+    return ok
+      ? "已恢复跟随 OpenCode 默认模型"
+      : "已清除自定义模型，但当前会话切换默认模型失败；下条消息时会重试"
   }
 
   const slash = arg.indexOf("/")
@@ -77,34 +105,50 @@ async function setModel(ctx: CommandContext, arg: string): Promise<string> {
   const providerID = arg.slice(0, slash)
   const modelID = arg.slice(slash + 1)
 
-  const res = await ctx.client.config.providers()
-  const providers = res.data?.providers ?? []
-  const provider = providers.find((p) => p.id === providerID)
-  if (!provider) {
-    return `未找到 provider: ${providerID}\n可用 provider: ${providers.map((p) => p.id).join(", ") || "无"}`
+  const { data: models } = await cc.ctx.model.list()
+  const enabled = models.filter((m) => m.enabled)
+  const providers = [...new Set(enabled.map((m) => m.providerID))]
+  if (!providers.includes(providerID)) {
+    return `未找到 provider: ${providerID}\n可用 provider: ${providers.join(", ") || "无"}`
   }
-  if (!provider.models[modelID]) {
-    const available = Object.keys(provider.models).slice(0, 20).join(", ")
+  const match = enabled.find(
+    (m) => m.providerID === providerID && (m.id === modelID || m.modelID === modelID),
+  )
+  if (!match) {
+    const available = enabled
+      .filter((m) => m.providerID === providerID)
+      .map((m) => m.id)
+      .slice(0, 20)
+      .join(", ")
     return `${providerID} 下没有模型 ${modelID}\n可用模型: ${available || "无"}`
   }
 
-  ctx.store.setModel({ providerID, modelID })
-  return `已切换模型: ${providerID}/${modelID}`
+  cc.store.setModel({ providerID, id: match.id })
+  const ok = await switchSessionModel(cc, match.providerID, match.id)
+  return ok
+    ? `已切换模型: ${providerID}/${match.id}`
+    : `已保存模型: ${providerID}/${match.id}（当前会话切换失败，下条消息时会重试）`
 }
 
-async function listModels(ctx: CommandContext): Promise<string> {
-  const res = await ctx.client.config.providers()
-  const providers = res.data?.providers ?? []
-  if (providers.length === 0) return "没有可用的 provider，请检查 opencode 配置与登录状态"
+async function listModels(cc: CommandContext): Promise<string> {
+  const { data: models } = await cc.ctx.model.list()
+  const enabled = models.filter((m) => m.enabled)
+  if (enabled.length === 0) return "没有可用的模型，请检查 opencode 配置与登录状态"
+
+  const groups = new Map<string, string[]>()
+  for (const model of enabled) {
+    const list = groups.get(model.providerID) ?? []
+    list.push(model.id)
+    groups.set(model.providerID, list)
+  }
 
   const lines: string[] = []
-  for (const provider of providers) {
-    const models = Object.keys(provider.models)
-    lines.push(`${provider.id} (${models.length})`)
-    for (const modelID of models.slice(0, 15)) {
-      lines.push(`  ${provider.id}/${modelID}`)
+  for (const [providerID, ids] of groups) {
+    lines.push(`${providerID} (${ids.length})`)
+    for (const id of ids.slice(0, 15)) {
+      lines.push(`  ${providerID}/${id}`)
     }
-    if (models.length > 15) lines.push(`  ...其余 ${models.length - 15} 个已省略`)
+    if (ids.length > 15) lines.push(`  ...其余 ${ids.length - 15} 个已省略`)
   }
   lines.push("", "切换：/model <provider>/<model>")
   return lines.join("\n")

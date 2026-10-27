@@ -14,19 +14,52 @@ interface UploadUrlResponse {
 }
 import { WeChatStore } from "./store.js"
 import { parseMessage, formatForAI } from "./message.js"
+import { info } from "./log.js"
 import { MSG_TYPE_USER, MSG_TYPE_BOT, MSG_STATE_FINISH, MSG_ITEM_TEXT, MSG_ITEM_IMAGE } from "./types.js"
 
 const ILINK_BASE = "https://ilinkai.weixin.qq.com"
 const BOT_TYPE = "3"
 const LONG_POLL_TIMEOUT_MS = 35_000
+const POLL_RETRY_BASE_MS = 3_000
+const POLL_RETRY_MAX_MS = 30_000
 /** 关闭扫码页服务前的等待时间，需大于页面轮询间隔，否则页面看不到终态 */
 const QR_PAGE_LINGER_MS = 2_500
+/** 扫码相关请求的超时，避免网络挂起时登录流程永久卡住 */
+const QR_REQUEST_TIMEOUT_MS = 15_000
 
 type QrPageStatus = { status: "wait" | "scaned" | "confirmed" | "expired" }
+
+type QrStatusResponse = {
+  status: "wait" | "scaned" | "confirmed" | "expired"
+  bot_token?: string
+  ilink_bot_id?: string
+  baseurl?: string
+  ilink_user_id?: string
+}
+
+function escapeHtml(text: string): string {
+  return text.replace(/[&<>"']/g, (c) => {
+    switch (c) {
+      case "&":
+        return "&amp;"
+      case "<":
+        return "&lt;"
+      case ">":
+        return "&gt;"
+      case '"':
+        return "&quot;"
+      default:
+        return "&#39;"
+    }
+  })
+}
 
 export class WeChatClient {
   private account: AccountData | null = null
   private polling = false
+  private pollAbort: AbortController | null = null
+  private qrPageStop: (() => void) | null = null
+  private disposed = false
   private onMessageCallback:
     | ((prompt: string, senderId: string, contextToken: string | null, rawText: string) => Promise<void>)
     | null = null
@@ -34,12 +67,16 @@ export class WeChatClient {
   constructor(private store: WeChatStore) {}
 
   async init(): Promise<boolean> {
+    if (this.disposed) return false
     this.account = this.store.loadCredentials()
-    if (!this.account) {
-      this.account = await this.qrLogin()
-      if (!this.account) return false
+    if (this.account) {
+      info(`[wechat] 使用已保存账号: ${this.account.accountId}`)
+      return true
     }
-    console.log(`[wechat] 使用已保存账号: ${this.account.accountId}`)
+
+    this.account = await this.qrLogin()
+    if (this.disposed || !this.account) return false
+    info(`[wechat] 使用已保存账号: ${this.account.accountId}`)
     return true
   }
 
@@ -50,13 +87,25 @@ export class WeChatClient {
   }
 
   startPolling(): void {
-    if (this.polling) return
+    if (this.polling || this.disposed) return
     this.polling = true
-    this.pollLoop()
+    void this.pollLoop()
   }
 
   stopPolling(): void {
     this.polling = false
+    this.pollAbort?.abort()
+    this.pollAbort = null
+  }
+
+  /** 插件卸载后彻底停用：中止长轮询、关闭扫码页、丢弃回调，避免热重载后重复消费消息 */
+  dispose(): void {
+    if (this.disposed) return
+    this.disposed = true
+    this.stopPolling()
+    this.qrPageStop?.()
+    this.qrPageStop = null
+    this.onMessageCallback = null
   }
 
   async sendText(to: string, text: string): Promise<string> {
@@ -140,17 +189,21 @@ export class WeChatClient {
 
   private async pollLoop(): Promise<void> {
     let buf = this.store.getUpdatesBuf
-    console.log("[wechat] 开始监听微信消息...")
+    let failures = 0
+    info("[wechat] 开始监听微信消息...")
 
     while (this.polling) {
       try {
         const resp = await this.getUpdates(buf)
+        if (!this.polling) break
 
         if (resp.ret !== undefined && resp.ret !== 0) {
           console.error(`[wechat] getUpdates 错误: ret=${resp.ret} errmsg=${resp.errmsg ?? ""}`)
-          await this.sleep(5000)
+          await this.sleep(this.retryDelay(++failures))
           continue
         }
+
+        failures = 0
 
         if (resp.get_updates_buf) {
           buf = resp.get_updates_buf
@@ -158,6 +211,7 @@ export class WeChatClient {
         }
 
         for (const msg of resp.msgs ?? []) {
+          if (!this.polling) break
           if (msg.message_type !== MSG_TYPE_USER) continue
 
           const parsed = parseMessage(msg)
@@ -172,7 +226,7 @@ export class WeChatClient {
           }
 
           const senderShort = parsed.senderName
-          console.log(
+          info(
             `[wechat] 收到${parsed.isGroup ? "群" : "私"}消息 [${parsed.type}]: ` +
               `from=${senderShort} ` +
               `"${parsed.content.slice(0, 60)}"`,
@@ -185,13 +239,22 @@ export class WeChatClient {
           }
         }
       } catch (err) {
+        if (!this.polling) break
         console.error(`[wechat] 轮询异常: ${err}`)
-        await this.sleep(3000)
+        await this.sleep(this.retryDelay(++failures))
       }
     }
+    info("[wechat] 已停止监听微信消息")
+  }
+
+  /** 断网时避免 3 秒紧密重试刷日志：指数退避到上限 */
+  private retryDelay(failures: number): number {
+    return Math.min(POLL_RETRY_BASE_MS * 2 ** Math.min(failures - 1, 4), POLL_RETRY_MAX_MS)
   }
 
   private async getUpdates(buf: string): Promise<GetUpdatesResponse> {
+    const controller = new AbortController()
+    this.pollAbort = controller
     try {
       const raw = await this.apiCall(
         "ilink/bot/getupdates",
@@ -200,50 +263,72 @@ export class WeChatClient {
           base_info: { channel_version: "1.0.0" },
         },
         LONG_POLL_TIMEOUT_MS,
+        controller.signal,
       )
       return raw as GetUpdatesResponse
     } catch (err) {
-      if (err instanceof Error && err.name === "AbortError") {
+      if (controller.signal.aborted) {
         return { ret: 0, msgs: [], get_updates_buf: buf }
       }
       throw err
+    } finally {
+      if (this.pollAbort === controller) this.pollAbort = null
     }
   }
 
   private async qrLogin(): Promise<AccountData | null> {
-    console.log("[wechat] 正在获取微信登录二维码...")
+    if (this.disposed) return null
+    info("[wechat] 正在获取微信登录二维码...")
 
-    const qrResp = (await fetch(`${ILINK_BASE}/ilink/bot/get_bot_qrcode?bot_type=${encodeURIComponent(BOT_TYPE)}`).then(
-      (r) => r.json(),
-    )) as { qrcode: string; qrcode_img_content: string }
+    let qrResp: { qrcode: string; qrcode_img_content: string }
+    try {
+      qrResp = (await fetch(`${ILINK_BASE}/ilink/bot/get_bot_qrcode?bot_type=${encodeURIComponent(BOT_TYPE)}`, {
+        signal: AbortSignal.timeout(QR_REQUEST_TIMEOUT_MS),
+      }).then((r) => r.json())) as { qrcode: string; qrcode_img_content: string }
+    } catch (err) {
+      console.error(`[wechat] 获取登录二维码失败: ${err}`)
+      return null
+    }
 
     // 扫码页只读这个共享状态。get_qrcode_status 的 confirmed 只能被消费一次，
     // 页面与本循环各自直连该接口会互相抢占，导致本循环拿不到 confirmed。
     const shared: QrPageStatus = { status: "wait" }
     const qrPage = await this.startQrPage(qrResp, shared)
+    if (this.disposed) {
+      await this.closeQrPage(qrPage)
+      return null
+    }
     if (qrPage) {
-      console.log(`[wechat] 扫码页面已打开: ${qrPage.url}`)
+      info(`[wechat] 扫码页面已打开: ${qrPage.url}`)
     } else {
-      console.log("[wechat] 扫码页面启动失败，请复制以下链接到微信中打开:")
-      console.log(qrResp.qrcode_img_content)
+      info("[wechat] 扫码页面启动失败，请复制以下链接到微信中打开:")
+      info(qrResp.qrcode_img_content)
     }
 
-    console.log("[wechat] 等待扫码...")
+    info("[wechat] 等待扫码...")
     const deadline = Date.now() + 480_000
     let scannedPrinted = false
+    let statusErrors = 0
 
-    while (Date.now() < deadline) {
-      const status = (await fetch(
-        `${ILINK_BASE}/ilink/bot/get_qrcode_status?qrcode=${encodeURIComponent(qrResp.qrcode)}`,
-        { headers: { "iLink-App-ClientVersion": "1" } },
-      ).then((r) => r.json())) as {
-        status: "wait" | "scaned" | "confirmed" | "expired"
-        bot_token?: string
-        ilink_bot_id?: string
-        baseurl?: string
-        ilink_user_id?: string
+    while (!this.disposed && Date.now() < deadline) {
+      let status: QrStatusResponse
+      try {
+        status = (await fetch(
+          `${ILINK_BASE}/ilink/bot/get_qrcode_status?qrcode=${encodeURIComponent(qrResp.qrcode)}`,
+          {
+            headers: { "iLink-App-ClientVersion": "1" },
+            signal: AbortSignal.timeout(QR_REQUEST_TIMEOUT_MS),
+          },
+        ).then((r) => r.json())) as QrStatusResponse
+        statusErrors = 0
+      } catch (err) {
+        if (this.disposed) break
+        if (statusErrors++ === 0) console.warn(`[wechat] 查询扫码状态失败，将自动重试: ${err}`)
+        await this.sleep(1500)
+        continue
       }
 
+      if (this.disposed) break
       shared.status = status.status
 
       switch (status.status) {
@@ -251,12 +336,12 @@ export class WeChatClient {
           break
         case "scaned":
           if (!scannedPrinted) {
-            console.log("[wechat] 已扫码，请在微信中确认...")
+            info("[wechat] 已扫码，请在微信中确认...")
             scannedPrinted = true
           }
           break
         case "expired":
-          console.log("[wechat] 二维码已过期，请重新启动。")
+          info("[wechat] 二维码已过期，请重新启动。")
           await this.closeQrPage(qrPage)
           return null
         case "confirmed": {
@@ -274,7 +359,7 @@ export class WeChatClient {
             savedAt: new Date().toISOString(),
           }
           this.store.saveCredentials(account)
-          console.log("[wechat] 微信连接成功！")
+          info("[wechat] 微信连接成功！")
           await this.closeQrPage(qrPage)
           return account
         }
@@ -282,7 +367,13 @@ export class WeChatClient {
       await this.sleep(1000)
     }
 
-    console.log("[wechat] 登录超时")
+    if (this.disposed) {
+      info("[wechat] 登录已取消")
+      await this.closeQrPage(qrPage)
+      return null
+    }
+
+    info("[wechat] 登录超时")
     shared.status = "expired"
     await this.closeQrPage(qrPage)
     return null
@@ -291,8 +382,9 @@ export class WeChatClient {
   /** 留出一轮页面轮询的时间，让扫码页显示终态后再关闭本地服务 */
   private async closeQrPage(qrPage: { stop: () => void } | null): Promise<void> {
     if (!qrPage) return
-    await this.sleep(QR_PAGE_LINGER_MS)
+    if (!this.disposed) await this.sleep(QR_PAGE_LINGER_MS)
     qrPage.stop()
+    if (this.qrPageStop === qrPage.stop) this.qrPageStop = null
   }
 
   private async startQrPage(qrResp: { qrcode: string; qrcode_img_content: string }, shared: QrPageStatus) {
@@ -325,17 +417,23 @@ export class WeChatClient {
       const port = typeof address === "object" && address ? address.port : 0
       const pageUrl = `http://127.0.0.1:${port}/`
 
+      const stop = (): void => {
+        try {
+          server.closeAllConnections?.()
+          server.close()
+        } catch {}
+      }
+      this.qrPageStop = stop
+
+      if (this.disposed) {
+        stop()
+        this.qrPageStop = null
+        return null
+      }
+
       this.openBrowser(pageUrl)
 
-      return {
-        url: pageUrl,
-        stop: (): void => {
-          try {
-            server.closeAllConnections?.()
-            server.close()
-          } catch {}
-        },
-      }
+      return { url: pageUrl, stop }
     } catch (err) {
       console.error(`[wechat] 启动扫码页面失败: ${err}`)
       return null
@@ -359,6 +457,7 @@ export class WeChatClient {
   }
 
   private buildQrPageHtml(qrDataUrl: string, rawUrl: string): string {
+    const safeUrl = escapeHtml(rawUrl)
     return `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -383,7 +482,7 @@ export class WeChatClient {
     <p class="sub" id="sub">请使用微信「扫一扫」扫描以下二维码</p>
     <img class="qr" id="qr" src="${qrDataUrl}" alt="微信登录二维码">
     <div id="status" class="wait">等待扫码...</div>
-    <div class="link" id="link">或复制链接到微信中打开：<br>${rawUrl}</div>
+    <div class="link" id="link">或复制链接到微信中打开：<br>${safeUrl}</div>
   </div>
 <script>
   var done = false;
@@ -427,7 +526,12 @@ export class WeChatClient {
 </html>`
   }
 
-  private async apiCall(endpoint: string, body: object, timeoutMs = 15_000): Promise<object> {
+  private async apiCall(
+    endpoint: string,
+    body: object,
+    timeoutMs = 15_000,
+    externalSignal?: AbortSignal,
+  ): Promise<object> {
     if (!this.account) throw new Error("未登录")
 
     const url = `${this.account.baseUrl}/${endpoint}`
@@ -435,6 +539,12 @@ export class WeChatClient {
 
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), timeoutMs)
+    const onExternalAbort = (): void => controller.abort()
+    if (externalSignal?.aborted) {
+      controller.abort()
+    } else {
+      externalSignal?.addEventListener("abort", onExternalAbort, { once: true })
+    }
 
     try {
       const res = await fetch(url, {
@@ -449,14 +559,13 @@ export class WeChatClient {
         body: bodyStr,
         signal: controller.signal,
       })
-      clearTimeout(timer)
 
       const text = await res.text()
       if (!res.ok) throw new Error(`HTTP ${res.status}: ${text}`)
       return JSON.parse(text)
-    } catch (err) {
+    } finally {
       clearTimeout(timer)
-      throw err
+      externalSignal?.removeEventListener("abort", onExternalAbort)
     }
   }
 

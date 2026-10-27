@@ -58,8 +58,10 @@ export class WeChatStore {
       const file = path.join(this.dir, "model.json")
       if (!fs.existsSync(file)) return null
       const data = JSON.parse(fs.readFileSync(file, "utf-8"))
-      if (!data.providerID || !data.modelID) return null
-      return { providerID: data.providerID, modelID: data.modelID }
+      // V1 写入的是 modelID，V2 改为 id；读取时兼容两种
+      const id = data.id ?? data.modelID
+      if (!data.providerID || !id) return null
+      return { providerID: data.providerID, id }
     } catch {
       return null
     }
