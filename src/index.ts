@@ -547,12 +547,16 @@ const WeChatPlugin = Plugin.define({
 
       editor.add({
         name: "wechat_send_image",
-        description: "发送微信图片。当需要向微信发送图片时使用。",
+        description:
+          "发送微信图片。仅支持本机已存在的图片文件（png/jpg/jpeg/gif/webp/bmp，单张不超过 10MB），不支持发送其他类型文件。",
         input: {
           type: "object",
           properties: {
             sender_id: { type: "string", description: "发送者ID，同 wechat_reply" },
-            file_path: { type: "string", description: "图片文件的绝对路径 (PNG, JPG等)" },
+            file_path: {
+              type: "string",
+              description: "图片文件的绝对路径（png/jpg/jpeg/gif/webp/bmp，单张不超过 10MB）",
+            },
           },
           required: ["sender_id", "file_path"],
           additionalProperties: false,

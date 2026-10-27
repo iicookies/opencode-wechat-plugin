@@ -26,6 +26,9 @@ const POLL_RETRY_MAX_MS = 30_000
 const QR_PAGE_LINGER_MS = 2_500
 /** 扫码相关请求的超时，避免网络挂起时登录流程永久卡住 */
 const QR_REQUEST_TIMEOUT_MS = 15_000
+/** 允许发送的图片类型；模型可指定任意路径，必须在本机先做白名单校验 */
+const IMAGE_EXTENSIONS = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"])
+const IMAGE_MAX_BYTES = 10 * 1024 * 1024
 
 type QrPageStatus = { status: "wait" | "scaned" | "confirmed" | "expired" }
 
@@ -52,6 +55,54 @@ function escapeHtml(text: string): string {
         return "&#39;"
     }
   })
+}
+
+function isImageContent(buffer: Buffer, ext: string): boolean {
+  const head = (start: number, length: number) => buffer.subarray(start, start + length).toString("latin1")
+  switch (ext) {
+    case ".png":
+      return head(0, 8) === "\x89PNG\r\n\x1a\n"
+    case ".jpg":
+    case ".jpeg":
+      return buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff
+    case ".gif":
+      return head(0, 6) === "GIF87a" || head(0, 6) === "GIF89a"
+    case ".webp":
+      return head(0, 4) === "RIFF" && head(8, 4) === "WEBP"
+    case ".bmp":
+      return head(0, 2) === "BM"
+    default:
+      return false
+  }
+}
+
+/** 只读取通过白名单校验的图片，避免模型把任意本地文件（密钥、配置）当作图片外发 */
+function readImageFile(filePath: string): Buffer {
+  const ext = path.extname(filePath).toLowerCase()
+  if (!IMAGE_EXTENSIONS.has(ext)) {
+    throw new Error(`只允许发送图片文件（${[...IMAGE_EXTENSIONS].join(" ")}），当前文件: ${ext || "无扩展名"}`)
+  }
+
+  let stat: fs.Stats
+  try {
+    stat = fs.statSync(filePath)
+  } catch {
+    throw new Error(`图片文件不存在或无法访问: ${filePath}`)
+  }
+  if (!stat.isFile()) throw new Error(`不是普通文件: ${filePath}`)
+  if (stat.size > IMAGE_MAX_BYTES) {
+    throw new Error(`图片过大（${(stat.size / 1024 / 1024).toFixed(1)}MB），上限 ${IMAGE_MAX_BYTES / 1024 / 1024}MB`)
+  }
+
+  const buffer = fs.readFileSync(filePath)
+  if (buffer.length > IMAGE_MAX_BYTES) {
+    throw new Error(`图片过大（${(buffer.length / 1024 / 1024).toFixed(1)}MB），上限 ${IMAGE_MAX_BYTES / 1024 / 1024}MB`)
+  }
+  if (!isImageContent(buffer, ext)) {
+    throw new Error("文件内容不是有效图片，已拒绝发送")
+  }
+
+  return buffer
 }
 
 export class WeChatClient {
@@ -140,7 +191,7 @@ export class WeChatClient {
       throw new Error(`无上下文token，无法回复 ${to}`)
     }
 
-    const imageBuffer = fs.readFileSync(filePath)
+    const imageBuffer = readImageFile(filePath)
     const aesKey = crypto.randomBytes(16)
     const encrypted = this.encryptAesEcb(imageBuffer, aesKey)
 
